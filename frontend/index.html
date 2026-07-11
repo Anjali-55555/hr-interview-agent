@@ -1013,6 +1013,10 @@
                         <div id="eye-tracking-badge" class="eye-tracking-status hidden">
                             <i class="fas fa-eye mr-1"></i>Tracking
                         </div>
+                        <div id="face-model-loading-badge" class="hidden" style="position:absolute;top:10px;right:10px;background:rgba(0,0,0,0.75);color:white;padding:6px 12px;border-radius:15px;font-size:11px;z-index:25;display:flex;align-items:center;gap:6px;">
+                            <i class="fas fa-spinner fa-spin"></i>
+                            <span>Loading face detection...</span>
+                        </div>
                     </div>
                 </div>
                 
@@ -1257,6 +1261,50 @@
         let eyeTrackingInterval = null;
         let lastWarningTime = 0;
         const WARNING_COOLDOWN = 5000;
+        let faceApiLoaded = false;
+        let faceApiLoading = false;
+        let faceDetectionInProgress = false;
+        let faceApiScriptPromise = null;
+
+        function loadFaceApiScript() {
+            // Loads the face-api.js LIBRARY itself, only when first needed.
+            // Keeps it off the login/skills/config pages entirely.
+            if (window.faceapi) return Promise.resolve();
+            if (faceApiScriptPromise) return faceApiScriptPromise;
+
+            faceApiScriptPromise = new Promise((resolve, reject) => {
+                const script = document.createElement('script');
+                script.src = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js';
+                script.onload = () => resolve();
+                script.onerror = () => reject(new Error('Failed to load face-api.js library'));
+                document.head.appendChild(script);
+            });
+            return faceApiScriptPromise;
+        }
+
+        async function loadFaceApiModels() {
+            if (faceApiLoaded || faceApiLoading) return;
+            faceApiLoading = true;
+
+            const badge = document.getElementById('face-model-loading-badge');
+            if (badge) badge.classList.remove('hidden');
+
+            try {
+                await loadFaceApiScript();
+                const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model';
+                await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
+                await faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URL);
+                faceApiLoaded = true;
+                console.log('[FaceAPI] Models loaded');
+                showNotification('Face detection ready', 'success');
+            } catch (err) {
+                console.error('[FaceAPI] Failed to load models:', err);
+                showNotification('Face detection models failed to load - falling back to basic monitoring', 'warning');
+            } finally {
+                faceApiLoading = false;
+                if (badge) badge.classList.add('hidden');
+            }
+        }
         let recognition = null;
         let isRecording = false;
         let silenceTimer = null;
@@ -2277,6 +2325,7 @@ function closeMicTest() {
         // ==================== CAMERA & EYE TRACKING ====================
 
         async function setupCamera() {
+            loadFaceApiModels(); // fire and forget - starts downloading while camera permission is requested
             try {
                 const stream = await navigator.mediaDevices.getUserMedia({ 
                     video: { 
@@ -2330,83 +2379,120 @@ function closeMicTest() {
             stopEyeTracking();
         }
 
-        function initializeEyeTracking() {
+        async function initializeEyeTracking() {
             const video = document.getElementById('camera-stream');
             const canvas = document.getElementById('eye-tracking-canvas');
-            
+
             if (!video || !canvas) {
                 console.error('Video or canvas element not found');
                 return;
             }
-            
+
+            if (!faceApiLoaded) {
+                console.log('[FaceAPI] Models not ready yet, retrying...');
+                setTimeout(initializeEyeTracking, 500);
+                return;
+            }
+
             if (!video.videoWidth || !video.videoHeight) {
                 console.log('Video not ready, retrying...');
                 setTimeout(initializeEyeTracking, 500);
                 return;
             }
-            
+
             const ctx = canvas.getContext('2d');
-            canvas.width = video.videoWidth || 640;
-            canvas.height = video.videoHeight || 480;
-            
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+
             eyeTrackingActive = true;
             document.getElementById('eye-tracking-badge')?.classList.remove('hidden');
             document.getElementById('eye-tracking-status-display')?.classList.remove('hidden');
-            
-            let lastFrame = null;
+
+            const detectorOptions = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+
             let noFaceCount = 0;
-            let warningShown = false;
-            
-            eyeTrackingInterval = setInterval(() => {
+            let lookAwayCount = 0;
+            let noFaceWarningShown = false;
+            let lookAwayWarningShown = false;
+
+            eyeTrackingInterval = setInterval(async () => {
+                if (faceDetectionInProgress) return; // don't overlap detections
                 if (!video.videoWidth || video.paused || video.ended) return;
-                
-                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                const frameData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-                
-                if (lastFrame) {
-                    let significantPixels = 0;
-                    
-                    for (let i = 0; i < frameData.length; i += 4 * 10) {
-                        const diff = Math.abs(frameData[i] - lastFrame[i]) + 
-                                   Math.abs(frameData[i+1] - lastFrame[i+1]) + 
-                                   Math.abs(frameData[i+2] - lastFrame[i+2]);
-                        
-                        if (diff > 50) {
-                            significantPixels++;
-                        }
-                    }
-                    
-                    const motionPercentage = (significantPixels / (frameData.length / 40)) * 100;
-                    
-                    if (motionPercentage < 1) {
+
+                faceDetectionInProgress = true;
+                try {
+                    const result = await faceapi
+                        .detectSingleFace(video, detectorOptions)
+                        .withFaceLandmarks(true);
+
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                    if (!result) {
+                        // No face found in frame at all
                         noFaceCount++;
-                        if (noFaceCount > 30 && !warningShown) {
+                        lookAwayCount = 0;
+
+                        if (noFaceCount > 20 && !noFaceWarningShown) { // ~4s at 200ms interval
                             const now = Date.now();
                             if (now - lastWarningTime > WARNING_COOLDOWN) {
-                                recordViolation('No face detected - looking away from camera', 'high');
-                                showViolationWarning('Please look at the camera!');
+                                recordViolation('No face detected - user not visible to camera', 'high');
+                                showViolationWarning('Please stay visible to the camera!');
                                 lastWarningTime = now;
-                                warningShown = true;
-                                
-                                setTimeout(() => {
-                                    warningShown = false;
-                                }, WARNING_COOLDOWN);
+                                noFaceWarningShown = true;
+                                setTimeout(() => { noFaceWarningShown = false; }, WARNING_COOLDOWN);
                             }
                             noFaceCount = 0;
                         }
-                    } else {
-                        noFaceCount = 0;
-                        warningShown = false;
+                        return;
                     }
-                    
-                    ctx.strokeStyle = motionPercentage > 1 ? '#00ff00' : '#ff0000';
-                    ctx.lineWidth = 3;
-                    ctx.strokeRect(canvas.width/4, canvas.height/4, canvas.width/2, canvas.height/2);
+
+                    noFaceCount = 0;
+
+                    // Draw the REAL bounding box around the detected face
+                    const box = result.detection.box;
+                    ctx.strokeStyle = '#00ff00';
+                    ctx.lineWidth = 2;
+                    ctx.strokeRect(box.x, box.y, box.width, box.height);
+
+                    // Estimate head turn using landmark symmetry (nose position vs jaw center)
+                    const landmarks = result.landmarks;
+                    const nose = landmarks.getNose();
+                    const jaw = landmarks.getJawOutline();
+                    const noseX = nose[3].x;
+                    const leftJawX = jaw[0].x;
+                    const rightJawX = jaw[16].x;
+                    const faceCenterX = (leftJawX + rightJawX) / 2;
+                    const faceWidth = Math.abs(rightJawX - leftJawX) || 1;
+                    const offsetRatio = (noseX - faceCenterX) / faceWidth;
+
+                    const isLookingAway = Math.abs(offsetRatio) > 0.25; // tune 0.2-0.3 based on testing
+
+                    if (isLookingAway) {
+                        lookAwayCount++;
+                        ctx.strokeStyle = '#ff9900';
+                        ctx.strokeRect(box.x, box.y, box.width, box.height);
+
+                        if (lookAwayCount > 15 && !lookAwayWarningShown) { // ~3s
+                            const now = Date.now();
+                            if (now - lastWarningTime > WARNING_COOLDOWN) {
+                                recordViolation('Looking away from camera', 'high');
+                                showViolationWarning('Please look at the camera!');
+                                lastWarningTime = now;
+                                lookAwayWarningShown = true;
+                                setTimeout(() => { lookAwayWarningShown = false; }, WARNING_COOLDOWN);
+                            }
+                            lookAwayCount = 0;
+                        }
+                    } else {
+                        lookAwayCount = 0;
+                    }
+
+                } catch (err) {
+                    console.error('[FaceAPI] Detection error:', err);
+                } finally {
+                    faceDetectionInProgress = false;
                 }
-                
-                lastFrame = new Uint8ClampedArray(frameData);
-                
-            }, 100);
+            }, 200); // ~5 checks per second
         }
 
         function stopEyeTracking() {
@@ -3022,6 +3108,13 @@ function useGeneratedQuestions() {
             btn.disabled = true;
             btn.style.background = '#9CA3AF';
             btn.style.cursor = 'not-allowed';
+
+            // Start downloading face detection models now if video mode selected,
+            // so they're likely ready before the interview actually starts
+            const mode = document.querySelector('input[name="mode"]:checked')?.value;
+            if (mode === 'video') {
+                loadFaceApiModels();
+            }
         }
 
         function closeInstructionsModal() {
