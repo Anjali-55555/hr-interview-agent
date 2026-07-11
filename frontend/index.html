@@ -1305,6 +1305,28 @@
                 if (badge) badge.classList.add('hidden');
             }
         }
+
+        // Waits for face-api models to finish loading (they're usually already
+        // preloaded from the instructions screen by this point). Caps the wait
+        // at maxWaitMs so a slow connection can never block the interview timer
+        // indefinitely - if models aren't ready by then, we proceed anyway and
+        // detection will simply kick in a little late once it finishes loading.
+        function waitForFaceApiReady(maxWaitMs = 10000) {
+            if (faceApiLoaded) return Promise.resolve();
+            // Make sure loading has actually started (covers the case where
+            // preloading during the instructions modal never fired)
+            loadFaceApiModels();
+
+            return new Promise((resolve) => {
+                const start = Date.now();
+                const check = setInterval(() => {
+                    if (faceApiLoaded || Date.now() - start > maxWaitMs) {
+                        clearInterval(check);
+                        resolve();
+                    }
+                }, 150);
+            });
+        }
         let recognition = null;
         let isRecording = false;
         let silenceTimer = null;
@@ -3205,6 +3227,8 @@ window.isAskingQuestion = false;
                 
                 if (mode === 'video') {
                     await setupCamera();
+                    showNotification('Getting face detection ready...', 'info');
+                    await waitForFaceApiReady(10000); // cap at 10s so a slow connection can't stall the interview
                 } else {
                     // Voice mode: pre-warm microphone permission for Web Speech API
                     // Request and immediately release a stream so Chrome pre-grants mic access
