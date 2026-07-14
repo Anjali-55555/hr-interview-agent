@@ -10,6 +10,12 @@ exports.startInterview = async (req, res) => {
     const { experience, mode, duration, skills, securityEnabled, excludeQuestionIds } = req.body;
     const userId = req.userId;
 
+    // Fetch the user so we can snapshot their name/email onto the interview document
+    const user = await User.findById(userId).select('name email');
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
     // Get 10 questions for each round
     const questions = await Question.getUniqueQuestionsForUser(
       userId,
@@ -23,6 +29,8 @@ exports.startInterview = async (req, res) => {
     const sessionId = uuidv4();
     const interview = new Interview({
       user: userId,
+      candidateName: user.name,
+      candidateEmail: user.email,
       sessionId,
       configuration: {
         experience,
@@ -410,7 +418,8 @@ exports.endInterview = async (req, res) => {
 exports.getInterviewHistory = async (req, res) => {
   try {
     const interviews = await Interview.find({ user: req.userId })
-      .select('sessionId status scores configuration completedAt createdAt')
+      .populate('user', 'name email')
+      .select('sessionId status scores configuration completedAt createdAt candidateName candidateEmail')
       .sort({ createdAt: -1 })
       .limit(20);
 
@@ -429,7 +438,7 @@ exports.getInterviewDetails = async (req, res) => {
     const interview = await Interview.findOne({
       _id: interviewId,
       user: req.userId
-    });
+    }).populate('user', 'name email');
 
     if (!interview) {
       return res.status(404).json({ error: 'Interview not found' });
