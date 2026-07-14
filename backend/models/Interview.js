@@ -6,6 +6,11 @@ const interviewSchema = new mongoose.Schema({
     ref: 'User',
     required: true
   },
+  // Snapshot of the candidate's name/email at the time the interview was created.
+  // Stored directly on the document so it's visible in Atlas/Data Explorer
+  // without needing to cross-reference the users collection or use .populate().
+  candidateName: String,
+  candidateEmail: String,
   sessionId: {
     type: String,
     required: true,
@@ -149,7 +154,7 @@ interviewSchema.methods.calculateOverallScore = function() {
     this.rounds.technical.score,
     this.rounds.hr.score
   ].filter(s => s > 0);
-  
+
   this.scores = {
     aptitude: this.rounds.aptitude.score,
     technical: this.rounds.technical.score,
