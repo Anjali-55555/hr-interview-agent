@@ -15,4 +15,7 @@ backend/logs/
 *.log
 
 # Uploads
-backend/uploads/"backend/seedAtlas.js" 
+backend/uploads/
+
+# Scripts with database credentials
+backend/seedAtlas.js
